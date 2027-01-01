@@ -7,14 +7,14 @@ import pytest
 from dbpm.connect import ConnectSpec, sqlcl_name
 from dbpm.errors import ExecutionError
 from dbpm.db import (
-    acquire_operation_lease,
-    begin_operation,
     check_core,
     get_core_deployment_metadata,
-    get_current_operation,
-    record_operation_step,
-    release_operation_lease,
     run_sql_script,
+)
+from dbpm.core_operation import (
+    application_scope, complete_operation, get_current_operation,
+    get_operation_scopes, get_operation_steps, record_operation_step,
+    release_operation_lease, resume_operation, start_operation,
 )
 
 
@@ -65,56 +65,55 @@ def test_core_deployment_metadata_against_development_database():
     os.environ.get("DBPM_RUN_DB_TESTS") != "1",
     reason="set DBPM_RUN_DB_TESTS=1 to run database integration tests",
 )
-def test_composite_operation_lease_and_evidence_against_development_database():
+def test_core_operation_start_history_and_completion_against_development_database():
     connect = _integration_connect_spec()
     runner = os.environ.get("DBPM_SQL_RUNNER", "sql")
     if not connect:
         pytest.skip("No dbpm database connection environment is set")
-    operation_id = str(uuid.uuid4())
-    application_name = "DBPM_PHASE2_TEST"
-    normalized = operation_id.replace("-", "").upper()
+    scope = application_scope("CHECK_DBPM_" + uuid.uuid4().hex[:20])
+    lease = start_operation(connect=connect, runner=runner, primary_scope=scope,
+                            request_digest="integration-digest")
     try:
-        record = begin_operation(
-            connect=connect, runner=runner, operation_id=operation_id,
-            application_name=application_name, mode="INSTALL",
-        )
-        lease = acquire_operation_lease(
-            connect=connect, runner=runner, operation_id=operation_id,
-            lease_token=uuid.uuid4().hex,
-        )
-        with pytest.raises(ExecutionError, match="held by attempt 1 until"):
-            acquire_operation_lease(
-                connect=connect, runner=runner, operation_id=operation_id,
-                lease_token=uuid.uuid4().hex,
-            )
-        record_operation_step(
-            connect=connect, runner=runner, lease=lease,
-            step="database", state="DATABASE_COMPLETE", content_ref=application_name,
-        )
-        current = get_current_operation(
-            connect=connect, runner=runner, application_name=application_name,
-        )
-        assert record.operation_id == operation_id
-        assert lease.attempt_number == 1
-        assert current is not None and current.state == "DATABASE_COMPLETE"
+        record_operation_step(connect=connect, runner=runner, lease=lease,
+                              step="database", state="DATABASE_COMPLETE", content_ref="evidence")
+        current = get_current_operation(connect=connect, runner=runner, primary_scope=scope)
+        assert current is not None and current.operation_id == lease.operation_id
+        assert current.request_digest == "integration-digest"
+        assert get_operation_scopes(connect=connect, runner=runner,
+                                    operation_id=lease.operation_id) == [scope]
         release_operation_lease(connect=connect, runner=runner, lease=lease)
+        with pytest.raises(ExecutionError, match="digest mismatch"):
+            resume_operation(connect=connect, runner=runner,
+                             operation_id=lease.operation_id,
+                             expected_request_digest="wrong")
+        resumed = resume_operation(connect=connect, runner=runner,
+                                   operation_id=lease.operation_id,
+                                   expected_request_digest="integration-digest")
+        assert resumed.operation_id == lease.operation_id and resumed.attempt_number == 2
+        steps = get_operation_steps(connect=connect, runner=runner,
+                                    operation_id=lease.operation_id)
+        assert [(step.name, step.status, step.detail) for step in steps] == [
+            ("database", "DATABASE_COMPLETE", "evidence")
+        ]
+        complete_operation(connect=connect, runner=runner, lease=resumed)
+        assert get_current_operation(connect=connect, runner=runner, primary_scope=scope) is None
     finally:
-        cleanup = run_sql_script(
-            connect=connect, runner=runner, label="dbpm-operation-test-cleanup",
-            sql=f"""
+        cleanup = run_sql_script(connect=connect, runner=runner,
+            label="dbpm-operation-test-cleanup", sql=f"""
 WHENEVER SQLERROR EXIT FAILURE ROLLBACK
-DELETE FROM app_dictionary
- WHERE application_name = 'CORE'
-   AND (key LIKE 'DBPM_OP_{normalized}_%'
-        OR key = 'DBPM_CURRENT_OP_{application_name}');
+DELETE FROM core_operation_scope WHERE operation_id = '{lease.operation_id}';
+DELETE FROM core_operation_step WHERE operation_id = '{lease.operation_id}';
+DELETE FROM core_operation_requested_scope WHERE operation_id = '{lease.operation_id}';
+DELETE FROM core_operation WHERE operation_id = '{lease.operation_id}';
 COMMIT;
 EXIT SUCCESS
-""",
-        )
+""")
         assert cleanup.returncode == 0
 
 
 def test_integration_connect_spec_uses_raw_connect_string(monkeypatch):
+    for name in ("DBPM_DB_USER", "DBPM_DB_PASSWORD", "DBPM_DB_DSN"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DBPM_CONNECT", "user/password@db")
     monkeypatch.delenv("DBPM_CONNECT_NAME", raising=False)
 
@@ -122,6 +121,8 @@ def test_integration_connect_spec_uses_raw_connect_string(monkeypatch):
 
 
 def test_integration_connect_spec_uses_sqlcl_saved_connection(monkeypatch):
+    for name in ("DBPM_DB_USER", "DBPM_DB_PASSWORD", "DBPM_DB_DSN"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("DBPM_CONNECT", raising=False)
     monkeypatch.setenv("DBPM_CONNECT_NAME", "Development Database (APP_USER)")
 

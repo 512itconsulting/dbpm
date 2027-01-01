@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import shutil
+import uuid
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,13 @@ from .source import _tree_files, _tree_sha256
 
 LIFECYCLE_RECEIPT_SCHEMA = "dbpm.installed-lifecycle.v1"
 LIFECYCLE_RECEIPT_FILE = "lifecycle-receipt.json"
+
+
+def operation_plan_digest(plan: dict[str, object]) -> str:
+    canonical = dict(plan)
+    canonical.pop("operation", None)
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
 
 
 def snapshot_plan(plan: dict[str, object], *, runtime_prefix: str | None = None) -> dict[str, object]:
@@ -78,15 +87,64 @@ def write_lifecycle_receipt(plan: dict[str, object], *, runtime_prefix: str | No
     return path
 
 
-def load_lifecycle_receipt(*, runtime_prefix: str | None) -> dict[str, object]:
-    path = lifecycle_receipt_path(runtime_prefix)
+def write_pending_lifecycle_receipt(plan: dict[str, object], *, runtime_prefix: str | None) -> Path:
+    """Persist a candidate plan without replacing the installed receipt."""
+    directory = _store_path(runtime_prefix) / "pending"
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path = directory / f"{uuid.uuid4().hex}.json"
+    _write_receipt(path, plan)
+    return path
+
+
+def update_pending_lifecycle_receipt(path: Path, plan: dict[str, object]) -> None:
+    if path.parent.name != "pending" or not path.is_file():
+        raise ExecutionError(f"Pending lifecycle receipt is unavailable: {path}")
+    _write_receipt(path, plan)
+
+
+def load_pending_lifecycle_receipts(*, runtime_prefix: str | None) -> list[tuple[Path, dict[str, object]]]:
+    directory = _store_path(runtime_prefix) / "pending"
+    return [(path, _load_receipt(path)) for path in sorted(directory.glob("*.json"))]
+
+
+def promote_pending_lifecycle_receipt(path: Path, *, runtime_prefix: str | None) -> None:
+    if path.parent != _store_path(runtime_prefix) / "pending":
+        raise ExecutionError(f"Unexpected pending lifecycle receipt: {path}")
+    plan = _load_receipt(path)
+    operation = plan.get("operation")
+    if not isinstance(operation, dict) or operation.get("plan_digest") != operation_plan_digest(plan):
+        raise ExecutionError(f"Pending lifecycle receipt plan digest mismatch: {path}")
+    active = lifecycle_receipt_path(runtime_prefix)
+    if active.exists():
+        history = active.parent / "history"
+        history.mkdir(parents=True, mode=0o700, exist_ok=True)
+        backup = history / f"{uuid.uuid4().hex}.json"
+        shutil.copy2(active, backup)
+        os.chmod(backup, 0o600)
+    path.replace(active)
+
+
+def _write_receipt(path: Path, plan: dict[str, object]) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temporary.write_text(json.dumps({"schema": LIFECYCLE_RECEIPT_SCHEMA, "plan": plan},
+                                   indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    temporary.replace(path)
+
+
+def _load_receipt(path: Path) -> dict[str, object]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ExecutionError(f"Installed lifecycle receipt is unavailable or invalid: {path}") from exc
+        raise ExecutionError(f"Lifecycle receipt is unavailable or invalid: {path}") from exc
     if payload.get("schema") != LIFECYCLE_RECEIPT_SCHEMA or not isinstance(payload.get("plan"), dict):
-        raise ExecutionError(f"Unsupported installed lifecycle receipt: {path}")
+        raise ExecutionError(f"Unsupported lifecycle receipt: {path}")
     plan = payload["plan"]
+    _verify_snapshots(plan)
+    return plan
+
+
+def _verify_snapshots(plan: dict[str, object]) -> None:
     for package_plan in _package_plans(plan):
         snapshot = package_plan.get("snapshot")
         if not isinstance(snapshot, dict):
@@ -97,7 +155,10 @@ def load_lifecycle_receipt(*, runtime_prefix: str | None) -> dict[str, object]:
             raise ExecutionError(
                 f"Installed lifecycle snapshot checksum mismatch for {root}; no hook was executed"
             )
-    return plan
+
+
+def load_lifecycle_receipt(*, runtime_prefix: str | None) -> dict[str, object]:
+    return _load_receipt(lifecycle_receipt_path(runtime_prefix))
 
 
 def lifecycle_receipt_path(runtime_prefix: str | None) -> Path:

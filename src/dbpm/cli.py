@@ -6,7 +6,6 @@ import json
 import os
 import shlex
 import sys
-import uuid
 from pathlib import Path
 
 from .chain import ChainError, resolve_upgrade_chain
@@ -34,11 +33,11 @@ from .db import (
     get_application_state,
     get_core_deployment_metadata,
     get_deployment_provenance,
-    get_current_operation,
     get_installed_application_graph,
     get_target_identity,
     get_reverse_dependencies,
 )
+from .core_operation import application_scope, get_current_operation, get_operation, get_operation_scopes
 from .environment import DeploymentPolicy, policy_from_core_values, resolve_deployment_policy
 from .errors import DbpmError
 from .executor import execute_plan
@@ -77,7 +76,11 @@ from .progress import report_progress
 from .lifecycle import (
     lifecycle_receipt_path,
     load_lifecycle_receipt,
+    load_pending_lifecycle_receipts,
+    operation_plan_digest,
     snapshot_plan,
+    update_pending_lifecycle_receipt,
+    write_pending_lifecycle_receipt,
     write_lifecycle_receipt,
 )
 
@@ -222,10 +225,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif args.command == "uninstall" and args.source is None:
                 plan = _build_installed_uninstall_plan(args)
-            elif args.command == "resume" and args.runtime_prefix and (
-                args.source is None
-                or lifecycle_receipt_path(args.runtime_prefix).is_file()
-            ):
+            elif args.command == "resume":
                 plan = _build_installed_resume_plan(args)
             else:
                 if args.command == "install" and args.source is None and not getattr(args, "package", None):
@@ -1322,24 +1322,104 @@ def _build_installed_resume_plan(
 ) -> dict[str, object]:
     if args.source is None and not args.application:
         raise DbpmError("Source-free resume requires --application")
-    if not args.runtime_prefix:
-        raise DbpmError("Runtime recovery requires --runtime-prefix")
-    installed = load_lifecycle_receipt(runtime_prefix=args.runtime_prefix)
+    application_name = args.application
+    if application_name is None:
+        active_path = lifecycle_receipt_path(args.runtime_prefix)
+        if active_path.is_file():
+            active_plan = load_lifecycle_receipt(runtime_prefix=args.runtime_prefix)
+            active_package = active_plan.get("package")
+            if isinstance(active_package, dict):
+                application_name = str(active_package.get("application_name") or "")
+    if not application_name:
+        raise DbpmError("Resume requires --application when no installed receipt identifies the target")
+    primary = application_scope(application_name)
+    operation = get_current_operation(
+        connect=_connect_spec(args), runner=args.runner, primary_scope=primary
+    )
+    completed_reconcile = False
+    if operation is None and allow_completed:
+        active_path = lifecycle_receipt_path(args.runtime_prefix)
+        if not active_path.is_file():
+            raise DbpmError("Runtime reconciliation requires an installed lifecycle receipt")
+        active_plan = load_lifecycle_receipt(runtime_prefix=args.runtime_prefix)
+        active_operation = active_plan.get("operation")
+        if not isinstance(active_operation, dict) or not active_operation.get("operation_id"):
+            raise DbpmError("Installed lifecycle receipt has no Core operation ID")
+        operation = get_operation(connect=_connect_spec(args), runner=args.runner,
+                                  operation_id=str(active_operation["operation_id"]))
+        if operation.lifecycle_status != "COMPLETE":
+            raise DbpmError("Installed lifecycle operation is not complete")
+        completed_reconcile = True
+    if operation is None:
+        raise DbpmError(f"No recoverable Core operation exists for {args.application}")
+    pending = load_pending_lifecycle_receipts(runtime_prefix=args.runtime_prefix)
+    candidates: list[tuple[Path | None, dict[str, object]]] = []
+    for path, candidate in pending:
+        data = candidate.get("operation")
+        if isinstance(data, dict) and data.get("plan_digest") != operation_plan_digest(candidate):
+            raise DbpmError(f"Pending receipt plan digest mismatch: {path}")
+        if isinstance(data, dict) and data.get("primary_scope") == primary \
+                and data.get("plan_digest") == operation.request_digest \
+                and data.get("operation_id") in (None, operation.operation_id):
+            candidates.append((path, candidate))
+    active_path = lifecycle_receipt_path(args.runtime_prefix)
+    if active_path.is_file():
+        active = load_lifecycle_receipt(runtime_prefix=args.runtime_prefix)
+        data = active.get("operation")
+        if isinstance(data, dict) and data.get("plan_digest") != operation_plan_digest(active):
+            raise DbpmError("Installed lifecycle receipt plan digest mismatch")
+        if isinstance(data, dict) and data.get("operation_id") == operation.operation_id \
+                and data.get("plan_digest") == operation.request_digest:
+            candidates.append((None, active))
+    if len(candidates) != 1:
+        raise DbpmError(
+            f"Expected one verified receipt for Core operation {operation.operation_id}; "
+            f"found {len(candidates)}"
+        )
+    pending_path, installed = candidates[0]
+    connected_target = get_target_identity(connect=_connect_spec(args), runner=args.runner)
+    if installed.get("operation_target") != {
+        "service": connected_target.service_name, "schema": connected_target.schema_name
+    }:
+        raise DbpmError("Operation receipt target differs from the connected database")
+    recorded_value = installed.get("operation")
+    assert isinstance(recorded_value, dict)
+    recorded = dict(recorded_value)
+    initiating_mode = recorded.get("initiating_mode")
+    if initiating_mode not in ("install", "upgrade", "reinstall"):
+        raise DbpmError("Operation receipt has an invalid initiating mode")
+    runtime_only = recorded.get("runtime_only")
+    expected_runtime_only = installed.get("mode") == "resume"
+    if (runtime_only is not None and not isinstance(runtime_only, bool)) or (
+        (runtime_only is True) != expected_runtime_only
+    ):
+        raise DbpmError("Operation receipt runtime-only flag differs from the verified plan")
+    expected_mode = (
+        installed.get("runtime_reconcile_initiating_mode")
+        if expected_runtime_only else installed.get("mode")
+    )
+    if initiating_mode != expected_mode:
+        raise DbpmError("Operation receipt initiating mode differs from the verified plan")
+    if pending_path is None:
+        recorded.pop("pending_receipt_path", None)
+    expected_scopes = {primary, *[str(s) for s in recorded.get("participant_scopes", [])]}
+    core_scopes = set(get_operation_scopes(
+        connect=_connect_spec(args), runner=args.runner, operation_id=operation.operation_id
+    ))
+    if expected_scopes != core_scopes:
+        raise DbpmError("Pending receipt scopes do not match Core operation scopes")
     package = installed.get("package")
     recorded_app = package.get("application_name") if isinstance(package, dict) else None
-    if args.application and str(recorded_app or "").upper() != args.application.upper():
-        raise DbpmError(
-            f"Installed lifecycle receipt is for {recorded_app}, not {args.application.upper()}"
-        )
-    operation = get_current_operation(
-        connect=_connect_spec(args), runner=args.runner, application_name=str(recorded_app)
-    )
-    if operation is None:
-        raise DbpmError(f"No recoverable composite operation exists for {recorded_app}")
-    if operation.state == "VALIDATED" and not allow_completed:
-        raise DbpmError(f"Operation {operation.operation_id} is already complete")
+    if str(recorded_app or "").upper() != application_name.upper():
+        raise DbpmError("Operation receipt is for a different application")
+    if not recorded.get("operation_id") and pending_path is not None:
+        recorded["operation_id"] = operation.operation_id
+        installed["operation"] = recorded
+        update_pending_lifecycle_receipt(pending_path, installed)
     environment = _resolve_policy_for_plan("resume", args)
     result = dict(installed)
+    if completed_reconcile:
+        result["runtime_reconcile_initiating_mode"] = initiating_mode
     plans = result.get("packages")
     package_plans = plans if isinstance(plans, list) else [result]
     updated_plans: list[dict[str, object]] = []
@@ -1360,36 +1440,60 @@ def _build_installed_resume_plan(
         # in-flight operation started with (e.g. `upgrade`), not always
         # `install` -- an install script can legitimately refuse to run
         # against a schema its own upgrade already touched.
-        resumed_script_key = operation.mode if fresh_state is not None else "install"
-        script = (
-            lifecycle.get(resumed_script_key, lifecycle.get("install"))
-            if isinstance(lifecycle, dict)
-            else None
-        )
-        updated["mode"] = "resume" if fresh_state is not None else "install"
+        original_mode = updated.get("mode")
+        original_execution = updated.get("execution")
+        if not isinstance(original_execution, dict):
+            raise DbpmError(f"Operation receipt has no execution plan for {app_name}")
+        if recorded.get("runtime_only") is True and original_mode == "resume":
+            # The database phase was completed by an earlier operation. Keep
+            # this receipt's digest-bound script selection for verification;
+            # the executor will only run the runtime phase.
+            updated["mode"] = "resume"
+        else:
+            if original_mode not in ("install", "upgrade", "reinstall"):
+                raise DbpmError(f"Unsupported recorded deployment mode for {app_name}")
+            resumed_script_key = (
+                "install" if fresh_state is None or original_mode == "reinstall"
+                else original_mode
+            )
+            script = lifecycle.get(resumed_script_key) if isinstance(lifecycle, dict) else None
+            if original_execution.get("script") is not None and (
+                not isinstance(script, dict) or not script.get("path")
+            ):
+                raise DbpmError(f"Resume requires the {resumed_script_key} script for {app_name}")
+            if fresh_state is not None and (
+                original_execution.get("script") != (script.get("path") if isinstance(script, dict) else None)
+                or original_execution.get("script_ref") != (script.get("ref") if isinstance(script, dict) else None)
+            ):
+                raise DbpmError(f"Resume script differs from the verified plan for {app_name}")
+            updated["mode"] = "resume" if fresh_state is not None else "install"
+            updated["execution"] = {
+                "script": script.get("path") if isinstance(script, dict) else None,
+                "script_ref": script.get("ref") if isinstance(script, dict) else None,
+                "arguments": list(original_execution.get("arguments", [])),
+                "stdin": None,
+            }
         updated["policy"] = environment.evaluate("resume", dirty=False, approve=args.approve)
-        updated["execution"] = {
-            "script": script.get("path") if isinstance(script, dict) else None,
-            "script_ref": script.get("ref") if isinstance(script, dict) else None,
-            "arguments": list(updated.get("execution", {}).get("arguments", [])),
-            "stdin": None,
-        }
         updated["installed_state"] = fresh_state
         updated["operation_resume"] = True
         updated_plans.append(updated)
     result["mode"] = "resume"
-    result["operation"] = {
-        "operation_id": operation.operation_id,
-        "resume_existing": True,
-    }
+    new_operation = (
+        {"resume_existing": False, "runtime_only": True,
+         "initiating_mode": initiating_mode}
+        if completed_reconcile else
+        dict(recorded, operation_id=operation.operation_id, resume_existing=True)
+    )
+    result["operation"] = new_operation
+    if pending_path is not None:
+        result["operation"]["pending_receipt_path"] = str(pending_path)
     if isinstance(plans, list):
         result["packages"] = updated_plans
     else:
         result.update(updated_plans[0])
-        result["operation"] = {
-            "operation_id": operation.operation_id,
-            "resume_existing": True,
-        }
+        result["operation"] = dict(new_operation)
+        if pending_path is not None:
+            result["operation"]["pending_receipt_path"] = str(pending_path)
     return result
 
 
@@ -1617,30 +1721,56 @@ def _execute_or_explain(plan: dict[str, object], args: argparse.Namespace) -> No
         write_lifecycle_receipt(plan, runtime_prefix=runtime_prefix)
 
 
+def _operation_scopes(plan: dict[str, object]) -> tuple[str, list[str]]:
+    package = plan.get("package")
+    if not isinstance(package, dict) or not package.get("application_name"):
+        raise DbpmError("Core operation requires a root application_name")
+    primary = application_scope(str(package["application_name"]))
+    scopes = {primary}
+    packages = plan.get("packages")
+    for item in packages if isinstance(packages, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("package"), dict):
+            app_name = item["package"].get("application_name")
+            if app_name:
+                scopes.add(application_scope(str(app_name)))
+    for app_name in plan.get("removal_order", []) if isinstance(plan.get("removal_order"), list) else []:
+        scopes.add(application_scope(str(app_name)))
+    if isinstance(plan.get("application_runtime"), dict):
+        scopes.add("SCHEMA_RUNTIME")
+    return primary, sorted(scopes - {primary})
+
+
 def _prepare_composite_plan(
     plan: dict[str, object], *, runtime_prefix: str | None, connect: ConnectSpec | None,
 ) -> dict[str, object]:
-    if connect is None or not isinstance(plan.get("application_runtime"), dict):
+    if connect is None or str(plan.get("mode") or "") not in {
+        "install", "upgrade", "reinstall", "resume"
+    }:
         return plan
-    mode = str(plan.get("mode") or "")
-    if mode not in {"install", "upgrade", "reinstall", "resume"}:
-        return plan
+    package = plan.get("package")
+    if not isinstance(package, dict) or str(package.get("application_name") or "").upper() == "CORE":
+        return plan  # Core bootstrap uses its own deployment path.
     operation = plan.get("operation")
     if not isinstance(operation, dict):
-        operation = {"operation_id": str(uuid.uuid4()), "resume_existing": False}
+        operation = {"resume_existing": False}
         plan["operation"] = operation
-    operation["runtime_prefix"] = str(Path(runtime_prefix).expanduser().resolve()) if runtime_prefix else None
-    digest_input = dict(plan)
-    digest_input.pop("operation", None)
-    operation["plan_digest"] = str(plan.get("plan_digest") or hashlib.sha256(
-        json.dumps(digest_input, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest())
+    primary, participants = _operation_scopes(plan)
+    if not operation.get("resume_existing"):
+        operation["primary_scope"] = primary
+        operation["participant_scopes"] = participants
+    operation.setdefault("initiating_mode", str(plan.get("mode") or "install"))
+    operation["runtime_prefix"] = (
+        str(Path(runtime_prefix).expanduser().resolve()) if runtime_prefix else None
+    )
+    if not operation.get("plan_digest"):
+        operation["plan_digest"] = operation_plan_digest(plan)
     audit = plan.get("audit")
     if isinstance(audit, dict):
         operation["initiating_surface"] = audit.get("initiating_surface")
-    if mode != "resume":
-        receipt_path = write_lifecycle_receipt(plan, runtime_prefix=runtime_prefix)
-        operation["receipt_checksum"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    if not operation.get("resume_existing"):
+        path = write_pending_lifecycle_receipt(plan, runtime_prefix=runtime_prefix)
+        operation["pending_receipt_path"] = str(path)
+        update_pending_lifecycle_receipt(path, plan)
     return plan
 
 

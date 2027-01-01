@@ -7,6 +7,13 @@ and dbpm follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Use Core 3.6.0 operation leases and step history for connected deployments,
+  resume, graph reinstall, and development reset. Pending lifecycle receipts
+  preserve the previous installed receipt until deployment completes; ambiguous
+  database recovery requires manual reconciliation.
+
 ## [1.5.3] - 2026-09-10
 
 ### Fixed

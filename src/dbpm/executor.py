@@ -11,18 +11,31 @@ from typing import TextIO
 
 from .connect import ConnectSpec, build_sql_command
 from .db import (
-    acquire_operation_lease,
-    begin_operation,
+    check_core,
     delete_application,
     delete_system,
-    get_current_operation,
     get_application_state,
     get_installed_application_graph,
+    get_target_identity,
     record_deployment_provenance,
-    record_operation_step,
-    renew_operation_lease,
-    release_operation_lease,
     stage_deployment_provenance,
+)
+from .core_operation import (
+    application_scope,
+    complete_operation,
+    get_current_operation,
+    get_operation_scopes,
+    get_operation_steps,
+    record_operation_step,
+    release_operation_lease,
+    renew_operation_lease,
+    resume_operation,
+    start_operation,
+)
+from .lifecycle import (
+    operation_plan_digest,
+    promote_pending_lifecycle_receipt,
+    update_pending_lifecycle_receipt,
 )
 from .errors import ExecutionError
 from .progress import report_progress
@@ -51,6 +64,7 @@ class _ExecutionContext:
     package_index: int = 0
     package_total: int = 0
     defer_runtime: bool = False
+    fenced: bool = False
 
 
 def execute_plan(
@@ -64,15 +78,13 @@ def execute_plan(
     if context is None and plan.get("environment_reset") is True:
         if connect is None:
             raise ExecutionError("Environment reset requires a Core connection")
+        check_core(connect=connect, runner=runner, minimum_version="3.6.0")
         context = _new_execution_context()
-        record = begin_operation(
-            connect=connect, runner=runner, operation_id=str(uuid.uuid4()),
-            application_name="CORE", mode="environment-reset",
+        lease = start_operation(
+            connect=connect, runner=runner, primary_scope="SCHEMA_LIFECYCLE",
+            request_digest=str(plan.get("plan_digest") or "") or None,
         )
-        lease = acquire_operation_lease(
-            connect=connect, runner=runner, operation_id=record.operation_id,
-            lease_token=uuid.uuid4().hex,
-        )
+        completed = False
         try:
             runtime_removals = plan.get("runtime_removals", [])
             if not isinstance(runtime_removals, list):
@@ -114,8 +126,11 @@ def execute_plan(
                     "Environment reset audit found registered applications: "
                     + ", ".join(sorted(unexpected))
                 )
+            complete_operation(connect=connect, runner=runner, lease=lease)
+            completed = True
         finally:
-            release_operation_lease(connect=connect, runner=runner, lease=lease)
+            if not completed:
+                release_operation_lease(connect=connect, runner=runner, lease=lease)
         return 0
     if context is None and isinstance(plan.get("operation"), dict):
         return _execute_composite_operation(
@@ -148,7 +163,7 @@ def execute_plan(
                 raise ExecutionError("Graph reinstall requires a removal_order")
             # Runtime-backed graph reinstalls are already fenced by the outer
             # composite operation. Database-only plans need their own lease.
-            if not context.defer_runtime:
+            if not context.fenced:
                 package = plan.get("package")
                 root_application_name = (
                     str(package.get("application_name"))
@@ -158,13 +173,12 @@ def execute_plan(
                     raise ExecutionError(
                         "Graph reinstall requires a root package application_name"
                     )
-                record = begin_operation(
-                    connect=connect, runner=runner, operation_id=str(uuid.uuid4()),
-                    application_name=root_application_name, mode="reinstall",
-                )
-                graph_reinstall_lease = acquire_operation_lease(
-                    connect=connect, runner=runner, operation_id=record.operation_id,
-                    lease_token=uuid.uuid4().hex,
+                check_core(connect=connect, runner=runner, minimum_version="3.6.0")
+                graph_reinstall_lease = start_operation(
+                    connect=connect, runner=runner,
+                    primary_scope=application_scope(root_application_name),
+                    participant_scopes=sorted({application_scope(str(name)) for name in removal_order}
+                                              - {application_scope(root_application_name)}),
                 )
         try:
             if plan.get("graph_reinstall") is True:
@@ -197,6 +211,9 @@ def execute_plan(
                     runtime_prefix=runtime_prefix,
                     context=context,
                 )
+            if graph_reinstall_lease is not None:
+                complete_operation(connect=connect, runner=runner, lease=graph_reinstall_lease)
+                graph_reinstall_lease = None
         finally:
             if graph_reinstall_lease is not None:
                 release_operation_lease(connect=connect, runner=runner, lease=graph_reinstall_lease)
@@ -268,6 +285,7 @@ def _execute_composite_operation(
 ) -> int:
     if connect is None:
         raise ExecutionError("Composite operations require a Core connection")
+    check_core(connect=connect, runner=runner, minimum_version="3.6.0")
     operation = plan.get("operation")
     assert isinstance(operation, dict)
     package = plan.get("package")
@@ -275,41 +293,93 @@ def _execute_composite_operation(
         raise ExecutionError("Composite operation requires a root package")
     application_name = str(package.get("application_name") or package.get("name") or "")
     mode = str(plan.get("mode") or "install")
-    operation_id = str(operation.get("operation_id") or uuid.uuid4())
+    runtime_only = operation.get("runtime_only")
+    expected_runtime_only = mode == "resume" and "runtime_reconcile_initiating_mode" in plan
+    if (runtime_only is not None and not isinstance(runtime_only, bool)) or (
+        (runtime_only is True) != expected_runtime_only
+    ):
+        raise ExecutionError("Runtime-only flag differs from the verified plan")
+    if expected_runtime_only and (
+        plan["runtime_reconcile_initiating_mode"] not in ("install", "upgrade", "reinstall")
+        or operation.get("initiating_mode") != plan["runtime_reconcile_initiating_mode"]
+    ):
+        raise ExecutionError("Runtime reconciliation initiating mode differs from the verified plan")
     resume_existing = bool(operation.get("resume_existing"))
-    record = (
-        get_current_operation(
-            connect=connect, runner=runner, application_name=application_name
-        )
-        if resume_existing
-        else begin_operation(
+    target = get_target_identity(connect=connect, runner=runner)
+    target_value = {"service": target.service_name, "schema": target.schema_name}
+    if resume_existing:
+        if plan.get("operation_target") != target_value:
+            raise ExecutionError("Operation receipt target differs from the connected database")
+    else:
+        plan["operation_target"] = target_value
+        operation["plan_digest"] = operation_plan_digest(plan)
+        pending_path = operation.get("pending_receipt_path")
+        if pending_path:
+            update_pending_lifecycle_receipt(Path(str(pending_path)), plan)
+    primary = str(operation.get("primary_scope") or application_scope(application_name))
+    scopes = [str(scope) for scope in operation.get("participant_scopes", [])]
+    digest = str(operation.get("plan_digest") or "")
+    if not digest:
+        raise ExecutionError("Core operation requires a verified plan digest")
+    if resume_existing:
+        operation_id = str(operation.get("operation_id") or "")
+        if not operation_id:
+            raise ExecutionError("Resume requires an exact Core operation ID")
+        record = get_current_operation(connect=connect, runner=runner, primary_scope=primary)
+        if record is None or record.operation_id != operation_id or record.request_digest != digest:
+            raise ExecutionError("Core operation identity or digest differs from the receipt")
+        actual_scopes = set(get_operation_scopes(
+            connect=connect, runner=runner, operation_id=operation_id
+        ))
+        if actual_scopes != {primary, *scopes}:
+            raise ExecutionError("Core operation scopes differ from the receipt")
+        lease = resume_operation(
             connect=connect, runner=runner, operation_id=operation_id,
-            application_name=application_name, mode=mode,
+            expected_request_digest=digest,
         )
-    )
-    if record is None:
-        raise ExecutionError(f"No recoverable operation exists for {application_name}")
-    lease = acquire_operation_lease(
-        connect=connect, runner=runner, operation_id=record.operation_id,
-        lease_token=uuid.uuid4().hex,
-    )
+    else:
+        lease = start_operation(
+            connect=connect, runner=runner, primary_scope=primary,
+            participant_scopes=scopes, request_digest=digest,
+        )
+        operation["operation_id"] = lease.operation_id
+        pending_path = operation.get("pending_receipt_path")
+        if pending_path:
+            try:
+                update_pending_lifecycle_receipt(Path(str(pending_path)), plan)
+            except Exception:
+                release_operation_lease(connect=connect, runner=runner, lease=lease)
+                raise
     context = _new_execution_context()
     context.defer_runtime = True
+    context.fenced = True
     graph = plan.get("application_runtime")
-    assert isinstance(graph, dict)
     prefix = Path(runtime_prefix).expanduser().resolve() if runtime_prefix else None
-    database_complete = record.state in {
-        "DATABASE_COMPLETE", "RUNTIME_UNREACHABLE", "RUNTIME_ACTIVE", "VALIDATED"
-    }
-    if resume_existing and not database_complete:
-        # The recorded operation state is the authoritative evidence of what
-        # completed. Only fall back to a live Core status check when that
-        # evidence doesn't already show the database phase finished — this
-        # covers a crash between database completion and the step-evidence
-        # write, without ever discarding evidence that already says "done".
-        database_complete = _database_evidence_valid(
-            plan, connect=connect, runner=runner
-        )
+    try:
+        steps = get_operation_steps(connect=connect, runner=runner,
+                                    operation_id=lease.operation_id) if resume_existing else []
+        database_complete = any(step.name == "database" and step.status == "DATABASE_COMPLETE"
+                                for step in steps)
+        if resume_existing:
+            if database_complete and not _database_evidence_valid(plan, connect=connect, runner=runner):
+                raise ExecutionError("Core database-complete evidence disagrees with installed state")
+            if not database_complete and any(
+                step.name == "database_started" or
+                (step.name == "database" and step.status == "FAILED")
+                for step in steps
+            ):
+                raise ExecutionError(
+                    "Database phase may have partially changed installed state; "
+                    "inspect and reconcile it before retrying the script"
+                )
+        if operation.get("runtime_only"):
+            if not _database_evidence_valid(plan, connect=connect, runner=runner):
+                raise ExecutionError("Runtime reconciliation requires verified installed database state")
+            database_complete = True
+    except Exception:
+        release_operation_lease(connect=connect, runner=runner, lease=lease)
+        raise
+    completed = False
     try:
         if not database_complete:
             record_operation_step(
@@ -334,6 +404,38 @@ def _execute_composite_operation(
                 content_ref=application_name,
             )
         reachable = bool(prefix and prefix.is_dir() and os.access(prefix, os.W_OK))
+        if graph is None:
+            if not database_complete:
+                lease = renew_operation_lease(connect=connect, runner=runner, lease=lease)
+                record_operation_step(
+                    connect=connect, runner=runner, lease=lease,
+                    step="database_started", state="RESOLVED", content_ref=application_name,
+                )
+                try:
+                    execute_plan(plan, connect=connect, runner=runner,
+                                 runtime_prefix=runtime_prefix, context=context)
+                except Exception:
+                    record_operation_step(
+                        connect=connect, runner=runner, lease=lease,
+                        step="database", state="FAILED", content_ref=application_name,
+                    )
+                    raise
+                record_operation_step(
+                    connect=connect, runner=runner, lease=lease,
+                    step="database", state="DATABASE_COMPLETE", content_ref=application_name,
+                )
+            record_operation_step(
+                connect=connect, runner=runner, lease=lease,
+                step="composite_complete", state="COMPOSITE_COMPLETE",
+            )
+            pending_path = operation.get("pending_receipt_path")
+            if pending_path:
+                promote_pending_lifecycle_receipt(Path(str(pending_path)),
+                                                  runtime_prefix=runtime_prefix)
+            complete_operation(connect=connect, runner=runner, lease=lease)
+            completed = True
+            return 0
+        assert isinstance(graph, dict)
         if reachable:
             _preflight_application_runtime(
                 graph,
@@ -391,7 +493,7 @@ def _execute_composite_operation(
                 runtime_prefix=runtime_prefix, context=context,
                 recovery_mode=(
                     "reinstall" if plan.get("runtime_reconcile_replace") is True
-                    else record.mode.lower() if database_complete else None
+                    else str(operation.get("initiating_mode") or "install") if database_complete else None
                 ),
             )
             receipt = load_application_runtime_receipt(
@@ -417,12 +519,18 @@ def _execute_composite_operation(
         )
         record_operation_step(
             connect=connect, runner=runner, lease=lease,
-            step="composite_complete", state="VALIDATED",
+            step="composite_complete", state="COMPOSITE_COMPLETE",
             content_ref=str(receipt.generation),
         )
+        pending_path = operation.get("pending_receipt_path")
+        if pending_path:
+            promote_pending_lifecycle_receipt(Path(str(pending_path)), runtime_prefix=runtime_prefix)
+        complete_operation(connect=connect, runner=runner, lease=lease)
+        completed = True
         return 0
     finally:
-        release_operation_lease(connect=connect, runner=runner, lease=lease)
+        if not completed:
+            release_operation_lease(connect=connect, runner=runner, lease=lease)
 
 
 def _database_evidence_valid(
@@ -447,7 +555,10 @@ def _database_evidence_valid(
         state = get_application_state(
             connect=connect, runner=runner, application_name=app_name
         )
-        if state is None or state.deploy_status != "C":
+        expected_version = package.get("version")
+        if state is None or state.deploy_status != "C" or (
+            isinstance(expected_version, str) and state.version != expected_version
+        ):
             return False
     return checked or all(
         isinstance(item, dict)
