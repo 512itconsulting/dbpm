@@ -239,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
                     include_installed_state=include_installed,
                     show_progress=not args.dry_run and getattr(args, "verbose", False),
                 )
-            if args.command in {"install", "upgrade", "reinstall", "resume", "uninstall"}:
+            if args.command in {"install", "upgrade", "reinstall", "resume"}:
                 _apply_skip_runtime(plan, args)
             if args.command == "reinstall":
                 if _has_database_access(args):
@@ -587,7 +587,6 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("unused", "graph"),
         help="Remove unused automatic dependencies; graph requires DBPM_ALLOW_GRAPH_RESET",
     )
-    _add_skip_runtime_arg(uninstall)
 
     rollback = subparsers.add_parser(
         "rollback",
@@ -1041,6 +1040,13 @@ def _apply_skip_runtime(plan: dict[str, object], args: argparse.Namespace) -> No
         return
     if plan.get("application_runtime") is None:
         return
+    operation = plan.get("operation")
+    if isinstance(operation, dict) and operation.get("runtime_only") is True:
+        raise DbpmError(
+            "--skip-runtime cannot be used to resume a runtime-only operation; "
+            "the database phase is already complete and runtime staging/activation "
+            "is the only remaining work"
+        )
     policy = plan.get("policy")
     packages = plan.get("packages")
     if not isinstance(policy, dict) and isinstance(packages, list) and packages:

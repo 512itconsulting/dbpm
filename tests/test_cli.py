@@ -3274,6 +3274,25 @@ def test_apply_skip_runtime_blocked_when_core_deploy_locked():
     assert plan["application_runtime"] == {"receipt_backed": True}
 
 
+def test_apply_skip_runtime_blocked_for_runtime_only_resume():
+    plan = {
+        "application_runtime": {"receipt_backed": True},
+        "policy": {"policy_context": {"deployment_locked": False}},
+        "operation": {"runtime_only": True},
+    }
+    args = cli._build_parser().parse_args(["resume", "--skip-runtime"])
+
+    with pytest.raises(cli.DbpmError, match="--skip-runtime cannot be used to resume a runtime-only operation"):
+        cli._apply_skip_runtime(plan, args)
+
+    assert plan["application_runtime"] == {"receipt_backed": True}
+
+
+def test_uninstall_does_not_accept_skip_runtime_flag():
+    with pytest.raises(SystemExit):
+        cli._build_parser().parse_args(["uninstall", "--skip-runtime"])
+
+
 def test_install_dry_run_with_skip_runtime_nulls_plan_runtime(tmp_path: Path, monkeypatch, capsys):
     package = tmp_path / "package"
     _write_package(package)
