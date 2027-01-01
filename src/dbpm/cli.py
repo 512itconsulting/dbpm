@@ -1386,7 +1386,14 @@ def _build_installed_resume_plan(
     assert isinstance(recorded_value, dict)
     recorded = dict(recorded_value)
     initiating_mode = recorded.get("initiating_mode")
-    if initiating_mode not in ("install", "upgrade", "reinstall") or initiating_mode != installed.get("mode"):
+    if initiating_mode not in ("install", "upgrade", "reinstall"):
+        raise DbpmError("Operation receipt has an invalid initiating mode")
+    expected_mode = (
+        installed.get("runtime_reconcile_initiating_mode")
+        if recorded.get("runtime_only") is True and installed.get("mode") == "resume"
+        else installed.get("mode")
+    )
+    if initiating_mode != expected_mode:
         raise DbpmError("Operation receipt initiating mode differs from the verified plan")
     if pending_path is None:
         recorded.pop("pending_receipt_path", None)
@@ -1406,6 +1413,8 @@ def _build_installed_resume_plan(
         update_pending_lifecycle_receipt(pending_path, installed)
     environment = _resolve_policy_for_plan("resume", args)
     result = dict(installed)
+    if completed_reconcile:
+        result["runtime_reconcile_initiating_mode"] = initiating_mode
     plans = result.get("packages")
     package_plans = plans if isinstance(plans, list) else [result]
     updated_plans: list[dict[str, object]] = []
@@ -1427,33 +1436,39 @@ def _build_installed_resume_plan(
         # `install` -- an install script can legitimately refuse to run
         # against a schema its own upgrade already touched.
         original_mode = updated.get("mode")
-        if original_mode not in ("install", "upgrade", "reinstall"):
-            raise DbpmError(f"Unsupported recorded deployment mode for {app_name}")
-        resumed_script_key = (
-            "install" if fresh_state is None or original_mode == "reinstall"
-            else original_mode
-        )
-        script = lifecycle.get(resumed_script_key) if isinstance(lifecycle, dict) else None
         original_execution = updated.get("execution")
         if not isinstance(original_execution, dict):
             raise DbpmError(f"Operation receipt has no execution plan for {app_name}")
-        if original_execution.get("script") is not None and (
-            not isinstance(script, dict) or not script.get("path")
-        ):
-            raise DbpmError(f"Resume requires the {resumed_script_key} script for {app_name}")
-        if fresh_state is not None and (
-            original_execution.get("script") != (script.get("path") if isinstance(script, dict) else None)
-            or original_execution.get("script_ref") != (script.get("ref") if isinstance(script, dict) else None)
-        ):
-            raise DbpmError(f"Resume script differs from the verified plan for {app_name}")
-        updated["mode"] = "resume" if fresh_state is not None else "install"
+        if recorded.get("runtime_only") is True and original_mode == "resume":
+            # The database phase was completed by an earlier operation. Keep
+            # this receipt's digest-bound script selection for verification;
+            # the executor will only run the runtime phase.
+            updated["mode"] = "resume"
+        else:
+            if original_mode not in ("install", "upgrade", "reinstall"):
+                raise DbpmError(f"Unsupported recorded deployment mode for {app_name}")
+            resumed_script_key = (
+                "install" if fresh_state is None or original_mode == "reinstall"
+                else original_mode
+            )
+            script = lifecycle.get(resumed_script_key) if isinstance(lifecycle, dict) else None
+            if original_execution.get("script") is not None and (
+                not isinstance(script, dict) or not script.get("path")
+            ):
+                raise DbpmError(f"Resume requires the {resumed_script_key} script for {app_name}")
+            if fresh_state is not None and (
+                original_execution.get("script") != (script.get("path") if isinstance(script, dict) else None)
+                or original_execution.get("script_ref") != (script.get("ref") if isinstance(script, dict) else None)
+            ):
+                raise DbpmError(f"Resume script differs from the verified plan for {app_name}")
+            updated["mode"] = "resume" if fresh_state is not None else "install"
+            updated["execution"] = {
+                "script": script.get("path") if isinstance(script, dict) else None,
+                "script_ref": script.get("ref") if isinstance(script, dict) else None,
+                "arguments": list(original_execution.get("arguments", [])),
+                "stdin": None,
+            }
         updated["policy"] = environment.evaluate("resume", dirty=False, approve=args.approve)
-        updated["execution"] = {
-            "script": script.get("path") if isinstance(script, dict) else None,
-            "script_ref": script.get("ref") if isinstance(script, dict) else None,
-            "arguments": list(updated.get("execution", {}).get("arguments", [])),
-            "stdin": None,
-        }
         updated["installed_state"] = fresh_state
         updated["operation_resume"] = True
         updated_plans.append(updated)

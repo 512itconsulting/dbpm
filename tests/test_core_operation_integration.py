@@ -289,6 +289,60 @@ def test_reconcile_completed_operation_starts_new_runtime_only_run(tmp_path, mon
     assert prepared["operation"]["plan_digest"] != plan["operation"]["plan_digest"]
 
 
+
+def test_failed_runtime_reconciliation_resumes_its_core_operation(tmp_path, monkeypatch):
+    original = cli._prepare_composite_plan(_plan(runtime=True), runtime_prefix=str(tmp_path),
+                                           connect=connect_string("user/pass@db"))
+    _stamp_target(original)
+    original["operation"]["operation_id"] = "completed-id"
+    original_path = Path(original["operation"]["pending_receipt_path"])
+    update_pending_lifecycle_receipt(original_path, original)
+    promote_pending_lifecycle_receipt(original_path, runtime_prefix=str(tmp_path))
+    monkeypatch.setattr(cli, "get_current_operation", lambda **kw: None)
+    monkeypatch.setattr(cli, "get_operation", lambda **kw: OperationRecord(
+        "completed-id", "APPLICATION:DEMO", 1, "COMPLETE",
+        original["operation"]["plan_digest"], None, None, None,
+    ))
+    monkeypatch.setattr(cli, "get_operation_scopes", lambda **kw:
+                        ["APPLICATION:DEMO", "SCHEMA_RUNTIME"])
+    _mock_resume_policy(monkeypatch)
+    monkeypatch.setattr(cli, "_get_installed_state", lambda *a:
+                        {"application_name": "DEMO", "deploy_status": "C"})
+    reconciliation = cli._build_installed_resume_plan(_resume_args(tmp_path),
+                                                       allow_completed=True)
+    prepared = cli._prepare_composite_plan(reconciliation, runtime_prefix=str(tmp_path),
+                                           connect=connect_string("user/pass@db"))
+    _stamp_target(prepared)
+    digest = prepared["operation"]["plan_digest"]
+    assert prepared["mode"] == "resume"
+    assert prepared["runtime_reconcile_initiating_mode"] == "install"
+    prepared["operation"]["operation_id"] = "reconcile-id"
+    pending_path = Path(prepared["operation"]["pending_receipt_path"])
+    update_pending_lifecycle_receipt(pending_path, prepared)
+    monkeypatch.setattr(cli, "get_current_operation", lambda **kw:
+                        _record(digest, "reconcile-id"))
+    recovered = cli._build_installed_resume_plan(_resume_args(tmp_path))
+    assert recovered["operation"]["operation_id"] == "reconcile-id"
+    assert recovered["operation"]["resume_existing"] is True
+    assert recovered["operation"]["runtime_only"] is True
+    assert recovered["execution"]["script"] == "deploy.sql"
+
+
+def test_runtime_reconciliation_rejects_tampered_initiating_mode(tmp_path, monkeypatch):
+    plan = _plan(runtime=True)
+    plan["mode"] = "resume"
+    plan["runtime_reconcile_initiating_mode"] = "install"
+    plan["operation"] = {"resume_existing": False, "runtime_only": True,
+                         "initiating_mode": "upgrade"}
+    prepared = cli._prepare_composite_plan(plan, runtime_prefix=str(tmp_path),
+                                           connect=connect_string("user/pass@db"))
+    _stamp_target(prepared)
+    monkeypatch.setattr(cli, "get_current_operation", lambda **kw:
+                        _record(prepared["operation"]["plan_digest"]))
+    _mock_resume_policy(monkeypatch)
+    with pytest.raises(DbpmError, match="initiating mode differs"):
+        cli._build_installed_resume_plan(_resume_args(tmp_path))
+
 def test_runtime_failure_preserves_old_active_receipt_and_pending_id(tmp_path, monkeypatch):
     monkeypatch.setenv("DBPM_LOG_DIR", str(tmp_path / "logs"))
     old = _plan(runtime=True)
