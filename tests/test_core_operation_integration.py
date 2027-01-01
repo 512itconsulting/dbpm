@@ -150,6 +150,35 @@ def test_resume_rejects_tampered_initiating_mode(tmp_path, monkeypatch):
         cli._build_installed_resume_plan(_resume_args(tmp_path))
 
 
+
+@pytest.mark.parametrize("tampered_value", [True, "true"])
+def test_resume_rejects_runtime_only_flag_on_normal_receipt(tmp_path, monkeypatch, tampered_value):
+    plan = _plan()
+    plan["mode"] = "reinstall"
+    prepared = cli._prepare_composite_plan(plan, runtime_prefix=str(tmp_path),
+                                           connect=connect_string("user/pass@db"))
+    _stamp_target(prepared)
+    digest = prepared["operation"]["plan_digest"]
+    prepared["operation"]["runtime_only"] = tampered_value
+    update_pending_lifecycle_receipt(Path(prepared["operation"]["pending_receipt_path"]),
+                                     prepared)
+    assert operation_plan_digest(prepared) == digest
+    monkeypatch.setattr(cli, "get_current_operation", lambda **kw: _record(digest))
+    _mock_resume_policy(monkeypatch)
+    with pytest.raises(DbpmError, match="runtime-only flag differs"):
+        cli._build_installed_resume_plan(_resume_args(tmp_path))
+
+
+def test_executor_rejects_runtime_only_flag_without_reconciliation_plan(monkeypatch):
+    plan = _plan()
+    plan["mode"] = "resume"
+    plan["operation"] = {"runtime_only": True, "initiating_mode": "install"}
+    monkeypatch.setattr(executor, "check_core", lambda **kw: None)
+    monkeypatch.setattr(executor, "get_target_identity", lambda **kw:
+                        pytest.fail("unverified operation reached Core"))
+    with pytest.raises(ExecutionError, match="Runtime-only flag differs"):
+        executor.execute_plan(plan, connect="user/pass@db", runner="sql")
+
 def test_resume_requires_original_script_for_started_package(tmp_path, monkeypatch):
     plan = _plan()
     plan["mode"] = "upgrade"
@@ -341,6 +370,22 @@ def test_runtime_reconciliation_rejects_tampered_initiating_mode(tmp_path, monke
                         _record(prepared["operation"]["plan_digest"]))
     _mock_resume_policy(monkeypatch)
     with pytest.raises(DbpmError, match="initiating mode differs"):
+        cli._build_installed_resume_plan(_resume_args(tmp_path))
+
+
+def test_resume_rejects_cleared_runtime_only_flag(tmp_path, monkeypatch):
+    plan = _plan(runtime=True)
+    plan["mode"] = "resume"
+    plan["runtime_reconcile_initiating_mode"] = "install"
+    plan["operation"] = {"resume_existing": False, "runtime_only": False,
+                         "initiating_mode": "install"}
+    prepared = cli._prepare_composite_plan(plan, runtime_prefix=str(tmp_path),
+                                           connect=connect_string("user/pass@db"))
+    _stamp_target(prepared)
+    monkeypatch.setattr(cli, "get_current_operation", lambda **kw:
+                        _record(prepared["operation"]["plan_digest"]))
+    _mock_resume_policy(monkeypatch)
+    with pytest.raises(DbpmError, match="runtime-only flag differs"):
         cli._build_installed_resume_plan(_resume_args(tmp_path))
 
 def test_runtime_failure_preserves_old_active_receipt_and_pending_id(tmp_path, monkeypatch):

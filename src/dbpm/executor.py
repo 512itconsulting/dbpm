@@ -293,6 +293,17 @@ def _execute_composite_operation(
         raise ExecutionError("Composite operation requires a root package")
     application_name = str(package.get("application_name") or package.get("name") or "")
     mode = str(plan.get("mode") or "install")
+    runtime_only = operation.get("runtime_only")
+    expected_runtime_only = mode == "resume" and "runtime_reconcile_initiating_mode" in plan
+    if (runtime_only is not None and not isinstance(runtime_only, bool)) or (
+        (runtime_only is True) != expected_runtime_only
+    ):
+        raise ExecutionError("Runtime-only flag differs from the verified plan")
+    if expected_runtime_only and (
+        plan["runtime_reconcile_initiating_mode"] not in ("install", "upgrade", "reinstall")
+        or operation.get("initiating_mode") != plan["runtime_reconcile_initiating_mode"]
+    ):
+        raise ExecutionError("Runtime reconciliation initiating mode differs from the verified plan")
     resume_existing = bool(operation.get("resume_existing"))
     target = get_target_identity(connect=connect, runner=runner)
     target_value = {"service": target.service_name, "schema": target.schema_name}

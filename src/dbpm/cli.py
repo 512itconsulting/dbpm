@@ -1388,10 +1388,15 @@ def _build_installed_resume_plan(
     initiating_mode = recorded.get("initiating_mode")
     if initiating_mode not in ("install", "upgrade", "reinstall"):
         raise DbpmError("Operation receipt has an invalid initiating mode")
+    runtime_only = recorded.get("runtime_only")
+    expected_runtime_only = installed.get("mode") == "resume"
+    if (runtime_only is not None and not isinstance(runtime_only, bool)) or (
+        (runtime_only is True) != expected_runtime_only
+    ):
+        raise DbpmError("Operation receipt runtime-only flag differs from the verified plan")
     expected_mode = (
         installed.get("runtime_reconcile_initiating_mode")
-        if recorded.get("runtime_only") is True and installed.get("mode") == "resume"
-        else installed.get("mode")
+        if expected_runtime_only else installed.get("mode")
     )
     if initiating_mode != expected_mode:
         raise DbpmError("Operation receipt initiating mode differs from the verified plan")
